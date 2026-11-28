@@ -40,14 +40,15 @@ def test_pending_commands_fail_explicitly(args: list[str]) -> None:
     assert "todavía no está implementado" in result.output
 
 
-def test_import_flags_are_accepted(tmp_path: Path) -> None:
+def test_import_fails_without_an_accounts_file(tmp_path: Path) -> None:
+    # Checked before touching the database: store_id cannot be validated without it.
     feed = tmp_path / "feed.csv"
     feed.write_text("product_id,title,price,store_id\n", encoding="utf-8")
 
     result = runner.invoke(app, ["import", str(feed), "--force"])
 
     assert result.exit_code == ExitCode.FAILURE
-    assert "todavía no está implementado" in result.output
+    assert "No se puede importar" in result.output
 
 
 def test_invalid_configuration_fails_before_running(monkeypatch: pytest.MonkeyPatch) -> None:

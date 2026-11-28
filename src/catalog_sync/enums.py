@@ -9,7 +9,8 @@ from enum import StrEnum
 
 class ImportStatus(StrEnum):
     ACCEPTED = "accepted"
-    REJECTED = "rejected"
+    REJECTED = "rejected"  # a file-level guard tripped; catalog unchanged
+    FAILED = "failed"  # the transaction failed (database error, bug); catalog unchanged
 
 
 class RejectionReason(StrEnum):

@@ -94,6 +94,9 @@ class FeedImport(Base):
     products_removed: Mapped[int | None]
     products_restored: Mapped[int | None]
     products_quarantined: Mapped[int | None]  # present, kept their last good data
+    # What the counters cannot hold: guards evaluated and overridden, file issues,
+    # warnings, invalid new products not created, the error of a failed import...
+    details: Mapped[dict[str, Any]] = mapped_column(server_default=text("'{}'::jsonb"))
 
     __table_args__ = (
         CheckConstraint(

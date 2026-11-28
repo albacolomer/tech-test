@@ -7,10 +7,11 @@ from pathlib import Path
 import pytest
 from sqlalchemy import Engine, create_engine, make_url, text
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from catalog_sync.db.base import Base
 from catalog_sync.db.migrate import upgrade_to_head
-from catalog_sync.db.session import create_db_engine
+from catalog_sync.db.session import create_db_engine, create_session_factory
 
 # Database used by integration tests. It is dropped and recreated on every test
 # session, so it must never be the application's database.
@@ -83,3 +84,17 @@ def db_session(migrated_engine: Engine) -> Iterator[Session]:
         finally:
             session.close()
             transaction.rollback()
+
+
+@pytest.fixture
+def clean_engine(migrated_engine: Engine) -> Engine:
+    """The test database, emptied before the test: for code that commits."""
+    tables = ", ".join(f'"{table.name}"' for table in Base.metadata.sorted_tables)
+    with migrated_engine.begin() as connection:
+        connection.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+    return migrated_engine
+
+
+@pytest.fixture
+def session_factory(clean_engine: Engine) -> sessionmaker[Session]:
+    return create_session_factory(clean_engine)

@@ -8,15 +8,20 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import TYPE_CHECKING, Annotated, NoReturn
 
 import typer
 from pydantic import ValidationError
 
 from catalog_sync import doctor as doctor_checks
+from catalog_sync.accounts import AccountsFileError, load_accounts
 from catalog_sync.config import Settings
+from catalog_sync.enums import ImportStatus
 from catalog_sync.exit_codes import ExitCode
 from catalog_sync.log import configure_logging
+
+if TYPE_CHECKING:
+    from catalog_sync.importer import ImportResult
 
 app = typer.Typer(
     name="catalog-sync",
@@ -57,8 +62,13 @@ def _not_implemented(command: str) -> NoReturn:
     raise typer.Exit(ExitCode.FAILURE)
 
 
+# Row errors and warnings printed by `import`; the rest stay in the database.
+MAX_LISTED = 50
+
+
 @app.command("import")
 def import_feed(
+    ctx: typer.Context,
     feed: Annotated[
         Path,
         typer.Argument(
@@ -69,13 +79,116 @@ def import_feed(
         bool,
         typer.Option(
             "--force",
-            help="Acepta el feed aunque supere los umbrales de seguridad "
-            "(productos retirados o filas inválidas).",
+            help="Acepta el feed aunque supere los umbrales de seguridad (productos "
+            "retirados, filas inválidas) o parezca truncado. No acepta ficheros ilegibles, "
+            "con otra cabecera o sin filas, ni filas inválidas.",
         ),
     ] = False,
 ) -> None:
     """Valida el feed y guarda el catálogo en la base de datos."""
-    _not_implemented("import")
+    from catalog_sync.db.session import create_db_engine, create_session_factory
+    from catalog_sync.importer import import_feed as run_import
+
+    settings = _settings(ctx)
+    try:
+        accounts = load_accounts(settings.accounts_file)
+        data = feed.read_bytes()
+    except (AccountsFileError, OSError) as exc:
+        typer.echo(f"No se puede importar: {exc}", err=True)
+        raise typer.Exit(ExitCode.FAILURE) from exc
+
+    engine = create_db_engine(settings.database_url)
+    try:
+        result = run_import(
+            create_session_factory(engine),
+            data,
+            file_name=feed.name,
+            known_accounts=accounts.keys(),
+            max_invalid_ratio=settings.import_max_invalid_ratio,
+            max_removed_ratio=settings.import_max_removed_ratio,
+            force=force,
+        )
+    finally:
+        engine.dispose()
+    _print_import(result, feed.name)
+    raise typer.Exit(result.exit_code)
+
+
+def _print_import(result: ImportResult, file_name: str) -> None:
+    parsed, number = result.parsed, f"#{result.import_id}" if result.import_id else "(sin id)"
+    if result.status is ImportStatus.FAILED:
+        typer.echo(f"Importación {number} de {file_name} fallida: {result.error}", err=True)
+        typer.echo("El catálogo no ha cambiado.", err=True)
+        return
+
+    decision = result.decision
+    if decision is None or result.status is ImportStatus.REJECTED:
+        typer.echo(f"Importación {number} de {file_name} RECHAZADA. El catálogo no ha cambiado.")
+        for message in decision.messages if decision else ():
+            typer.echo(f"  - {message}")
+        if (
+            decision is not None
+            and decision.reason is not None
+            and not any(not issue.forceable for issue in parsed.file_issues)
+        ):
+            typer.echo("  Si el feed es correcto, repite la importación con --force.")
+    else:
+        typer.echo(f"Importación {number} de {file_name} aceptada.")
+        if decision.overridden:
+            overridden = ", ".join(code.value for code in decision.overridden)
+            typer.echo(f"  Forzada con --force; umbrales ignorados: {overridden}")
+            for message in decision.messages:
+                typer.echo(f"  - {message}")
+
+    if parsed.data_rows:
+        typer.echo(
+            f"  Filas: {parsed.data_rows} ({parsed.invalid_rows} inválidas, "
+            f"{parsed.blank_lines} en blanco); productos válidos: {len(parsed.rows)}"
+        )
+    counts = result.counts
+    if counts is not None:
+        typer.echo(
+            f"  Productos: {counts.added} nuevos, {counts.updated} actualizados, "
+            f"{counts.removed} retirados, {counts.restored} restaurados, "
+            f"{counts.unchanged} sin cambios"
+        )
+        if counts.quarantined:
+            typer.echo(
+                f"  En cuarentena: {counts.quarantined} (fila inválida: conservan sus "
+                "últimos datos válidos y no se retiran)"
+            )
+        if counts.not_created:
+            typer.echo(f"  No creados por fila inválida: {', '.join(counts.not_created)}")
+        if counts.not_restored:
+            typer.echo(f"  No restaurados por fila inválida: {', '.join(counts.not_restored)}")
+
+    _print_listed(
+        "Filas inválidas",
+        [
+            f"línea {e.line_no} [{e.product_id or 'sin product_id legible'}]: "
+            + "; ".join(field.message for field in e.errors)
+            for e in parsed.row_errors
+        ],
+    )
+    _print_listed(
+        "Avisos",
+        [
+            f"líneas {', '.join(map(str, w.line_nos))}"
+            + (f" [{w.product_id}]" if w.product_id else "")
+            + f": {w.message}"
+            for w in parsed.warnings
+        ],
+    )
+
+
+def _print_listed(title: str, lines: list[str]) -> None:
+    if not lines:
+        return
+    typer.echo(f"{title} ({len(lines)}):")
+    for line in lines[:MAX_LISTED]:
+        typer.echo(f"  {line}")
+    if len(lines) > MAX_LISTED:
+        typer.echo(f"  ... y {len(lines) - MAX_LISTED} más (guardadas en la base de datos)")
 
 
 @app.command()

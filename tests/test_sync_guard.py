@@ -86,3 +86,13 @@ def test_locked_out_message() -> None:
     assert format_result(SyncResult(dry_run=False, locked_out=True)) == [
         "Ya hay una sincronización en curso; no se inicia otra."
     ]
+
+
+def test_a_dry_run_verdict_is_a_prediction() -> None:
+    lines = format_result(SyncResult(dry_run=True, accounts=(report(blocked=True),)))
+
+    assert lines[0].startswith("Simulación (--dry-run)")
+    assert lines[-1] == (
+        "Resultado previsto si se ejecuta: retiradas bloqueadas en alguna cuenta; "
+        "revisa antes de forzar (código 5)"
+    )

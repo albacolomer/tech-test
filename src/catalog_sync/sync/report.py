@@ -62,7 +62,11 @@ def format_result(result: SyncResult) -> list[str]:
             missing = ", ".join(str(a) for a in sorted(result.unplanned_accounts))
             lines.append(f"Cuentas pedidas por el catálogo que no están en accounts.csv: {missing}")
     code = result.exit_code
-    lines.append(f"Resultado: {_VERDICT[code]} (código {int(code)})")
+    if result.dry_run:
+        # Nothing was executed: this is what a real run would report from this plan.
+        lines.append(f"Resultado previsto si se ejecuta: {_VERDICT[code]} (código {int(code)})")
+    else:
+        lines.append(f"Resultado: {_VERDICT[code]} (código {int(code)})")
     return lines
 
 

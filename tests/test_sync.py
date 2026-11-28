@@ -8,6 +8,7 @@ planner (test_planner.py).
 
 from __future__ import annotations
 
+import json
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator
@@ -591,7 +592,9 @@ def test_account_lost_midway_stops_only_that_account(env: Env) -> None:
     assert (account1.outcome, account1.error_code) == (AccountOutcome.UNAVAILABLE, "token_expired")
     assert (account1.count(A.CREATE, S.SUCCEEDED), account1.count(A.CREATE, S.FAILED)) == (2, 1)
     assert account1.count(A.CREATE, S.SKIPPED) == 2
-    assert env.sim.calls(1)[-1] == ("POST", "K3", 401)  # nothing tried after it
+    # Stopped at the first 401: not retried, and nothing tried after it.
+    assert env.sim.calls(1)[-1] == ("POST", "K3", 401)
+    assert env.sim.calls(1).count(("POST", "K3", 401)) == 1
     assert done(result)[2] == (5, 0, 0)  # account 2 carried on
     env.assert_mirror_matches(1, 2)  # the 2 confirmed creates are mirrored
     [alert] = env.alerts(AlertKind.ACCOUNT_UNAVAILABLE)
@@ -617,6 +620,54 @@ def test_portal_down_for_an_account_stops_it_after_three_failures(env: Env) -> N
     assert (account1.count(A.CREATE, S.FAILED), account1.count(A.CREATE, S.SKIPPED)) == (3, 4)
     assert done(result)[2] == (7, 0, 0)
     assert result.exit_code is ExitCode.SYNC_INCOMPLETE
+
+
+def failing_posts(plan: dict[tuple[int, str], int]) -> Wrap:
+    """POSTs answered with the given status, by (account, sku); the rest reach the portal."""
+
+    def hook(request: httpx.Request) -> httpx.Response | None:
+        if request.method != "POST":
+            return None
+        status = plan.get((account_of(request), json.loads(request.content)["sku"]))
+        if status is None:
+            return None
+        code = {503: "unavailable", 422: "validation"}[status]
+        return httpx.Response(status, json={"error": code, "detail": "injected"})
+
+    return Wrap(hook)
+
+
+def test_unanswered_streak_is_per_account_and_reset_only_by_a_success(env: Env) -> None:
+    small_portal(env)
+    env.import_csv(*(f"K{i},Pieza,10.00,1|2" for i in range(1, 6)))
+    # Account 1: K1, K2 unanswered, K3 succeeds (reset), K4, K5 unanswered: never 3 in a
+    # row. Account 2: K1 unanswered: with a shared counter it would be the 3rd in a row.
+    wrap = failing_posts({(1, "K1"): 503, (1, "K2"): 503, (1, "K4"): 503, (1, "K5"): 503,
+                          (2, "K1"): 503})  # fmt: skip
+
+    result = env.sync(wrap)
+
+    account1, account2 = by_account(result)[1], by_account(result)[2]
+    assert (account1.count(A.CREATE, S.FAILED), account1.count(A.CREATE, S.SUCCEEDED)) == (4, 1)
+    assert account1.count(A.CREATE, S.SKIPPED) == 0
+    assert account1.error_code == "operations_failed"  # not stopped
+    assert (account2.count(A.CREATE, S.FAILED), account2.count(A.CREATE, S.SUCCEEDED)) == (1, 4)
+    assert account2.count(A.CREATE, S.SKIPPED) == 0
+
+
+def test_a_rejection_does_not_reset_the_unanswered_streak(env: Env) -> None:
+    small_portal(env)
+    env.import_csv(*(f"K{i},Pieza,10.00,1" for i in range(1, 6)))
+    # K3 gets a 422: an answer, not a success. K4 is the 3rd unanswered: K5 is skipped.
+    wrap = failing_posts({(1, "K1"): 503, (1, "K2"): 503, (1, "K3"): 422, (1, "K4"): 503})
+
+    result = env.sync(wrap)
+
+    account1 = by_account(result)[1]
+    assert account1.error_code == "portal_unavailable"
+    assert (account1.count(A.CREATE, S.FAILED), account1.count(A.CREATE, S.SKIPPED)) == (4, 1)
+    [k3] = [op for op in env.operations() if op.product_id == "K3"]
+    assert (k3.status, k3.error_code) == (S.FAILED, "validation")
 
 
 def test_sync_without_a_catalog_fails_and_writes_nothing(env: Env) -> None:
@@ -694,6 +745,7 @@ def test_cli_sync_prints_a_summary_and_exits_with_the_result(cli_env: Env) -> No
     assert "actualizar L13 [K1]: precio 9.00 → 10.00" in preview.output
     assert "retirar L1 [ORPH00]: no está en el catálogo activo" in preview.output
     assert "Retiradas se bloquearían: 12 retiradas de 13" in preview.output
+    assert "Resultado previsto si se ejecuta: retiradas bloqueadas" in preview.output
     assert cli_env.writes() == []
 
     blocked = runner.invoke(app, ["sync"])

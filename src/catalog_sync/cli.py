@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, NoReturn
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 from pydantic import ValidationError
@@ -55,11 +55,6 @@ def _settings(ctx: typer.Context) -> Settings:
     if not isinstance(settings, Settings):  # only if a command bypassed the callback
         raise RuntimeError("settings not initialised")
     return settings
-
-
-def _not_implemented(command: str) -> NoReturn:
-    typer.echo(f"`{command}` todavía no está implementado.", err=True)
-    raise typer.Exit(ExitCode.FAILURE)
 
 
 # Row errors and warnings printed by `import`; the rest stay in the database.
@@ -245,10 +240,34 @@ def sync(
 
 @app.command()
 def status(
+    ctx: typer.Context,
     product_id: Annotated[str, typer.Argument(help="Referencia de la pieza (product_id).")],
 ) -> None:
-    """Explica el estado de una pieza en el catálogo y en cada cuenta."""
-    _not_implemented("status")
+    """Explica el estado de una pieza en el catálogo y en cada cuenta.
+
+    Solo lee la base de datos (no consulta Piezalia): muestra lo que leyó la última
+    sincronización.
+    """
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from catalog_sync.db.session import create_db_engine
+    from catalog_sync.status import collect_status, format_status
+
+    settings = _settings(ctx)
+    engine = create_db_engine(settings.database_url)
+    try:
+        found = collect_status(
+            engine, product_id.strip(), max_title_length=settings.max_title_length
+        )
+    except SQLAlchemyError as exc:
+        reason = str(getattr(exc, "orig", None) or exc).strip().splitlines()[0]
+        typer.echo(f"No se puede consultar la base de datos: {reason}", err=True)
+        raise typer.Exit(ExitCode.FAILURE) from exc
+    finally:
+        engine.dispose()
+    for line in format_status(found):
+        typer.echo(line)
+    raise typer.Exit(ExitCode.OK if found.known else ExitCode.FAILURE)
 
 
 @app.command()

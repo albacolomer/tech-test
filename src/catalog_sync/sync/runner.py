@@ -52,10 +52,29 @@ log = logging.getLogger(__name__)
 # Distinct from the import lock: an import may run during a sync (the sync planned
 # against a snapshot, and the next sync picks the new catalog up).
 SYNC_LOCK_KEY = 7_120_002
-# Writes of one account in a row that exhaust their retries: the portal is down for
-# that account, so the rest of its operations are skipped instead of each one
-# waiting through its own retries.
+# Writes of one account in a row that the portal did not answer (retries exhausted,
+# or outcome left ambiguous): the portal is down for that account, so the rest of its
+# operations are skipped instead of each one waiting through its own retries.
 MAX_CONSECUTIVE_TRANSIENT_FAILURES = 3
+
+
+@dataclass
+class _UnansweredStreak:
+    """Per-account count of consecutive unanswered writes. A new one starts for each
+    account. Only a successful write resets it; a rejection that is an answer (422,
+    404) leaves it as it is. Permanent errors (401) do not use it: they stop the
+    account at once."""
+
+    limit: int = MAX_CONSECUTIVE_TRANSIENT_FAILURES
+    count: int = 0
+
+    def succeeded(self) -> None:
+        self.count = 0
+
+    def unanswered(self) -> bool:
+        """Count one more; True when the account must stop."""
+        self.count += 1
+        return self.count >= self.limit
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,7 +391,7 @@ class _Sync:
     ) -> None:
         assert report.plan is not None
         account_id = report.account_id
-        consecutive_transient = 0
+        streak = _UnansweredStreak()
         for op, operation_id in zip(report.plan.operations, operation_ids, strict=True):
             if op.action is OperationAction.DELETE and report.deletes_blocked:
                 continue
@@ -385,33 +404,32 @@ class _Sync:
                 self._fail_account(report, AccountOutcome.UNAVAILABLE, exc)
                 self._skip_rest(run_id, report, exc.code or "account_unavailable", str(exc))
                 return
-            except AmbiguousWriteError as exc:
-                self._finish_failed(report, op, operation_id, OperationStatus.UNCERTAIN, exc)
-                consecutive_transient = 0
+            except (AmbiguousWriteError, RetriesExhaustedError) as exc:
+                status = (
+                    OperationStatus.UNCERTAIN
+                    if isinstance(exc, AmbiguousWriteError)
+                    else OperationStatus.FAILED
+                )
+                self._finish_failed(report, op, operation_id, status, exc)
+                if streak.unanswered():
+                    detail = f"{streak.count} escrituras seguidas sin respuesta: {exc}"
+                    self._skip_rest(run_id, report, "portal_unavailable", detail)
+                    break
             except ListingNotFoundError as exc:  # PUT: gone meanwhile; next run re-plans
                 self._finish_failed(report, op, operation_id, OperationStatus.FAILED, exc)
                 with self.sessions.begin() as session:
                     store.forget_listing(session, account_id, op.listing_id or "")
-                consecutive_transient = 0
-            except RetriesExhaustedError as exc:
-                self._finish_failed(report, op, operation_id, OperationStatus.FAILED, exc)
-                consecutive_transient += 1
-                if consecutive_transient >= MAX_CONSECUTIVE_TRANSIENT_FAILURES:
-                    detail = f"{consecutive_transient} escrituras seguidas sin respuesta: {exc}"
-                    self._skip_rest(run_id, report, "portal_unavailable", detail)
-                    break
             except PiezaliaError as exc:  # 422, or an answer the API does not describe
                 # A write answered 2xx with a body we cannot read may have been applied.
                 status = OperationStatus.UNCERTAIN if exc.status is None else OperationStatus.FAILED
                 self._finish_failed(report, op, operation_id, status, exc)
-                consecutive_transient = 0
             else:
                 with self.sessions.begin() as session:
                     store.record_success(session, operation_id, op, result, run_id)
                 report.results[(op.action, OperationStatus.SUCCEEDED)] += 1
                 report.recovered += result.outcome is WriteOutcome.RECOVERED
                 report.already_deleted += result.outcome is WriteOutcome.ALREADY_DELETED
-                consecutive_transient = 0
+                streak.succeeded()
 
         if any(status is OperationStatus.UNCERTAIN for _, status in report.results):
             self._refresh_mirror(run_id, account_id)

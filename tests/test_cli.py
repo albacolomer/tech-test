@@ -25,11 +25,10 @@ def test_import_requires_an_existing_file(tmp_path: Path) -> None:
     assert result.exit_code == ExitCode.USAGE
 
 
-def test_pending_commands_fail_explicitly() -> None:
-    result = runner.invoke(app, ["status", "0044000602"])
+def test_status_requires_a_product_id() -> None:
+    result = runner.invoke(app, ["status"])
 
-    assert result.exit_code == ExitCode.FAILURE
-    assert "todavía no está implementado" in result.output
+    assert result.exit_code == ExitCode.USAGE
 
 
 @pytest.mark.parametrize("args", [["sync"], ["sync", "--dry-run", "--allow-mass-delete"]])

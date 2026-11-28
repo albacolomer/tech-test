@@ -1,0 +1,50 @@
+name: catalog-sync
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: catalog
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-catalog}
+      POSTGRES_DB: catalog
+    ports:
+      - "127.0.0.1:${DB_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U catalog -d catalog"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Piezalia simulator, built as provided (not modified).
+  portal:
+    build: ./portal-sim
+    ports:
+      - "127.0.0.1:${PORTAL_HOST_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/openapi.json')"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The CLI. One-off runs: `docker compose run --rm app <command>`.
+  app:
+    build: .
+    profiles: ["cli"]
+    environment:
+      CATALOG_SYNC_DATABASE_URL: postgresql+psycopg://catalog:${POSTGRES_PASSWORD:-catalog}@db:5432/catalog
+      CATALOG_SYNC_PIEZALIA_BASE_URL: http://portal:8080
+      CATALOG_SYNC_ACCOUNTS_FILE: /config/accounts.csv
+      CATALOG_SYNC_LOG_LEVEL: ${CATALOG_SYNC_LOG_LEVEL:-INFO}
+    volumes:
+      - ./accounts.csv:/config/accounts.csv:ro
+      - ./data:/data:ro
+    depends_on:
+      db:
+        condition: service_healthy
+      portal:
+        condition: service_healthy
+
+volumes:
+  pgdata:

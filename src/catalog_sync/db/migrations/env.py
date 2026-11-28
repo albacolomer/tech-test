@@ -8,6 +8,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import create_engine, pool
 
+import catalog_sync.db.models  # noqa: F401  (registers the tables in Base.metadata)
 from catalog_sync.config import Settings
 from catalog_sync.db.base import Base
 

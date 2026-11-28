@@ -68,3 +68,15 @@ pytest                        # tests
 ruff check . && ruff format --check .
 mypy
 ```
+
+Los tests marcados `integration` necesitan Postgres (`docker compose up -d db`). Usan su
+propia base `catalog_test`, que se borra y se recrea en cada ejecución; se puede cambiar con
+`TEST_DATABASE_URL` (tiene que acabar en `_test`). Si Postgres no está accesible, esos tests se
+saltan e indican el motivo; `pytest -m "not integration"` los excluye.
+
+Nueva migración tras cambiar los modelos:
+
+```sh
+alembic revision --autogenerate -m "descripción"   # revisar el fichero generado
+catalog-sync migrate
+```

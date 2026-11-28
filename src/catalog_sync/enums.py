@@ -67,6 +67,14 @@ class OperationStatus(StrEnum):
     INTERRUPTED = "interrupted"  # left unfinished by a run that died
 
 
+class OperationOutcome(StrEnum):
+    """How a succeeded operation succeeded."""
+
+    APPLIED = "applied"
+    RECOVERED = "recovered"  # POST response lost (504 / timeout); the listing was found
+    ALREADY_DELETED = "already_deleted"  # DELETE answered 404: the listing was not there
+
+
 class AlertKind(StrEnum):
     FEED_REJECTED = "feed_rejected"
     DELETES_BLOCKED = "deletes_blocked"

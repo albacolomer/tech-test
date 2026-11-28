@@ -193,8 +193,14 @@ def _print_listed(title: str, lines: list[str]) -> None:
 
 @app.command()
 def sync(
+    ctx: typer.Context,
     dry_run: Annotated[
-        bool, typer.Option("--dry-run", help="Muestra el plan sin escribir en Piezalia.")
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Lee las cuentas y muestra el plan sin escribir nada (ni en Piezalia ni en "
+            "la base de datos).",
+        ),
     ] = False,
     allow_mass_delete: Annotated[
         bool,
@@ -205,7 +211,36 @@ def sync(
     ] = False,
 ) -> None:
     """Deja cada cuenta de Piezalia como dice el catálogo."""
-    _not_implemented("sync")
+    from catalog_sync.db.session import create_db_engine
+    from catalog_sync.piezalia import PiezaliaClient
+    from catalog_sync.sync import SyncOptions, run_sync
+    from catalog_sync.sync.report import format_result
+
+    settings = _settings(ctx)
+    try:
+        accounts = load_accounts(settings.accounts_file)
+    except AccountsFileError as exc:
+        typer.echo(f"No se puede sincronizar: {exc}", err=True)
+        raise typer.Exit(ExitCode.FAILURE) from exc
+
+    options = SyncOptions(
+        dry_run=dry_run,
+        allow_mass_delete=allow_mass_delete,
+        max_title_length=settings.max_title_length,
+        delete_free_allowance=settings.sync_delete_free_allowance,
+        delete_max_ratio=settings.sync_delete_max_ratio,
+    )
+    engine = create_db_engine(settings.database_url)
+    try:
+        with PiezaliaClient(
+            settings.piezalia_base_url, accounts, timeout_seconds=settings.http_timeout_seconds
+        ) as client:
+            result = run_sync(engine, client, list(accounts), options)
+    finally:
+        engine.dispose()
+    for line in format_result(result):
+        typer.echo(line)
+    raise typer.Exit(result.exit_code)
 
 
 @app.command()

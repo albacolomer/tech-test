@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import copy
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import Engine, create_engine, make_url, text
 from sqlalchemy.exc import OperationalError
@@ -12,6 +16,12 @@ from sqlalchemy.orm import Session, sessionmaker
 from catalog_sync.db.base import Base
 from catalog_sync.db.migrate import upgrade_to_head
 from catalog_sync.db.session import create_db_engine, create_session_factory
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+# Simulator used by integration tests: reset (wiped) by every test that uses it.
+PORTAL_URL = os.environ.get("TEST_PIEZALIA_URL", "http://127.0.0.1:8080")
+_CONFIG_FILE = REPO_ROOT / "portal-sim" / "config" / "default.json"
+DEFAULT_CONFIG = json.loads(_CONFIG_FILE.read_text("utf-8"))
 
 # Database used by integration tests. It is dropped and recreated on every test
 # session, so it must never be the application's database.
@@ -98,3 +108,47 @@ def clean_engine(migrated_engine: Engine) -> Engine:
 @pytest.fixture
 def session_factory(clean_engine: Engine) -> sessionmaker[Session]:
     return create_session_factory(clean_engine)
+
+
+# ------------------------------------------------------------------- simulator
+
+
+class Simulator:
+    def __init__(self, admin: httpx.Client) -> None:
+        self.admin = admin
+
+    def reset(self, **overrides: Any) -> None:
+        """Boot config, with top-level keys (and ``failures`` keys) replaced."""
+        config = copy.deepcopy(DEFAULT_CONFIG)
+        failures = overrides.pop("failures", None)
+        config.update(overrides)
+        if failures is not None:
+            config["failures"] = failures
+        self.admin.post("/_admin/reset", json=config).raise_for_status()
+
+    def listings(self, account: int) -> list[dict[str, Any]]:
+        state = self.admin.get("/_admin/state").json()
+        return [x for x in state["listings"] if x["account"] == account]
+
+    def calls(self, account: int | None = None) -> list[tuple[str, str, int]]:
+        """(method, sku, status) for each request the portal received."""
+        return [
+            (c["method"], c["sku"], c["status"])
+            for c in self.admin.get("/_admin/calls").json()
+            if account is None or c["account"] == account
+        ]
+
+
+@pytest.fixture
+def sim() -> Iterator[Simulator]:
+    with httpx.Client(base_url=PORTAL_URL, timeout=5) as admin:
+        try:
+            admin.get("/_admin/state").raise_for_status()
+        except httpx.HTTPError:
+            pytest.skip(f"simulator not reachable at {PORTAL_URL} (docker compose up -d portal)")
+        simulator = Simulator(admin)
+        simulator.reset()
+        try:
+            yield simulator
+        finally:
+            admin.post("/_admin/reset")  # back to the boot config

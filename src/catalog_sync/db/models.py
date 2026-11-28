@@ -39,6 +39,7 @@ from catalog_sync.enums import (
     AlertKind,
     ImportStatus,
     OperationAction,
+    OperationOutcome,
     OperationReason,
     OperationStatus,
     ProductEventKind,
@@ -239,6 +240,9 @@ class SyncOperation(Base):
     action: Mapped[OperationAction] = mapped_column(_enum(OperationAction, "action"))
     reason: Mapped[OperationReason] = mapped_column(_enum(OperationReason, "reason"))
     status: Mapped[OperationStatus] = mapped_column(_enum(OperationStatus, "status"))
+    outcome: Mapped[OperationOutcome | None] = mapped_column(  # set when succeeded
+        _enum(OperationOutcome, "outcome")
+    )
     # Listing content (title, price) before and after the write, when it applies.
     before: Mapped[dict[str, Any] | None]
     after: Mapped[dict[str, Any] | None]

@@ -25,19 +25,19 @@ def test_import_requires_an_existing_file(tmp_path: Path) -> None:
     assert result.exit_code == ExitCode.USAGE
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["sync"],
-        ["sync", "--dry-run", "--allow-mass-delete"],
-        ["status", "0044000602"],
-    ],
-)
-def test_pending_commands_fail_explicitly(args: list[str]) -> None:
-    result = runner.invoke(app, args)
+def test_pending_commands_fail_explicitly() -> None:
+    result = runner.invoke(app, ["status", "0044000602"])
 
     assert result.exit_code == ExitCode.FAILURE
     assert "todavía no está implementado" in result.output
+
+
+@pytest.mark.parametrize("args", [["sync"], ["sync", "--dry-run", "--allow-mass-delete"]])
+def test_sync_fails_without_an_accounts_file(args: list[str]) -> None:
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == ExitCode.FAILURE
+    assert "No se puede sincronizar" in result.output
 
 
 def test_import_fails_without_an_accounts_file(tmp_path: Path) -> None:

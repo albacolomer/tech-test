@@ -8,9 +8,6 @@ wait: sleeps are recorded instead (except where a real timeout is the point).
 
 from __future__ import annotations
 
-import copy
-import json
-import os
 import time
 from collections.abc import Callable, Iterator
 from decimal import Decimal
@@ -31,55 +28,13 @@ from catalog_sync.piezalia import (
     RetryPolicy,
     WriteOutcome,
 )
+from conftest import PORTAL_URL, Simulator
 
 pytestmark = pytest.mark.integration
 
 REPO = Path(__file__).resolve().parents[1]
-PORTAL_URL = os.environ.get("TEST_PIEZALIA_URL", "http://127.0.0.1:8080")
-DEFAULT_CONFIG = json.loads((REPO / "portal-sim" / "config" / "default.json").read_text("utf-8"))
 ACCOUNTS = load_accounts(REPO / "accounts.csv")
 FAST = RetryPolicy(jitter=False, backoff_base_seconds=0.01)
-
-
-class Simulator:
-    def __init__(self, admin: httpx.Client) -> None:
-        self.admin = admin
-
-    def reset(self, **overrides: Any) -> None:
-        """Boot config, with top-level keys (and ``failures`` keys) replaced."""
-        config = copy.deepcopy(DEFAULT_CONFIG)
-        failures = overrides.pop("failures", None)
-        config.update(overrides)
-        if failures is not None:
-            config["failures"] = failures
-        self.admin.post("/_admin/reset", json=config).raise_for_status()
-
-    def listings(self, account: int) -> list[dict[str, Any]]:
-        state = self.admin.get("/_admin/state").json()
-        return [x for x in state["listings"] if x["account"] == account]
-
-    def calls(self, account: int | None = None) -> list[tuple[str, str, int]]:
-        """(method, sku, status) for each request the portal received."""
-        return [
-            (c["method"], c["sku"], c["status"])
-            for c in self.admin.get("/_admin/calls").json()
-            if account is None or c["account"] == account
-        ]
-
-
-@pytest.fixture
-def sim() -> Iterator[Simulator]:
-    with httpx.Client(base_url=PORTAL_URL, timeout=5) as admin:
-        try:
-            admin.get("/_admin/state").raise_for_status()
-        except httpx.HTTPError:
-            pytest.skip(f"simulator not reachable at {PORTAL_URL} (docker compose up -d portal)")
-        simulator = Simulator(admin)
-        simulator.reset()
-        try:
-            yield simulator
-        finally:
-            admin.post("/_admin/reset")  # back to the boot config
 
 
 @pytest.fixture

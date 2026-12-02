@@ -483,18 +483,45 @@ def test_lost_post_that_was_applied_is_found_not_resent(
     assert len(portal.listings) == 1
 
 
-@pytest.mark.parametrize("failure", [504, httpx.ReadTimeout])
-def test_lost_post_that_was_not_applied_is_sent_again(
-    client: PiezaliaClient, portal: FakePortal, sleeps: list[float], failure: Any
+@pytest.mark.parametrize(
+    ("failure", "status", "code"),
+    [
+        (504, 504, "gateway_timeout"),
+        (httpx.ReadTimeout, None, "timeout"),
+        (httpx.RemoteProtocolError, None, "connection_lost"),
+    ],
+)
+def test_lost_post_not_found_is_ambiguous_and_never_resent(
+    client: PiezaliaClient,
+    portal: FakePortal,
+    sleeps: list[float],
+    failure: Any,
+    status: int | None,
+    code: str,
 ) -> None:
-    portal.fail("POST", failure)  # fails before applying
+    portal.fail("POST", failure)  # not applied (yet): the re-read does not show it
 
-    result = create(client)
+    with pytest.raises(AmbiguousWriteError, match="no aparece al releer") as caught:
+        create(client)
 
-    assert (result.outcome, result.attempts) == (WriteOutcome.APPLIED, 2)
-    assert [r.method for r in portal.requests] == ["POST", "GET", "POST"]
-    assert len(portal.listings) == 1
-    assert sleeps == [0.5]
+    # The portal may still apply it after our read: a second POST could duplicate it.
+    assert [r.method for r in portal.requests] == ["POST", "GET"]
+    assert (caught.value.attempts, caught.value.status, caught.value.code) == (1, status, code)
+    assert sleeps == []
+    assert portal.listings == {}
+
+
+def test_lost_post_after_retryable_failures_is_ambiguous_on_that_attempt(
+    client: PiezaliaClient, portal: FakePortal, sleeps: list[float]
+) -> None:
+    portal.fail("POST", httpx.ConnectError, 503, 504)  # never left, nothing applied, lost
+
+    with pytest.raises(AmbiguousWriteError) as caught:
+        create(client)
+
+    assert [r.method for r in portal.requests] == ["POST", "POST", "POST", "GET"]
+    assert caught.value.attempts == 3
+    assert sleeps == [0.5, 1.0]
 
 
 def test_existing_listings_with_the_sku_are_not_mistaken_for_the_new_one(
@@ -503,16 +530,29 @@ def test_existing_listings_with_the_sku_are_not_mistaken_for_the_new_one(
     old = portal.add(1, "SKU1")
     portal.fail("POST", 504)  # not applied
 
+    with pytest.raises(AmbiguousWriteError):
+        create(client, known_listing_ids={old})
+
+    assert len(portal.calls("POST")) == 1
+
+
+def test_existing_listings_with_the_sku_are_skipped_when_recovering(
+    client: PiezaliaClient, portal: FakePortal
+) -> None:
+    old = portal.add(1, "SKU1")
+    portal.fail("POST", 504, apply=True)
+
     result = create(client, known_listing_ids={old})
 
-    assert result.outcome is WriteOutcome.APPLIED
-    assert len(portal.calls("POST")) == 2
+    assert result.outcome is WriteOutcome.RECOVERED
+    assert result.listing is not None and result.listing.listing_id == "L2"
 
 
 def test_lost_post_found_twice_returns_the_newest(
     client: PiezaliaClient, portal: FakePortal
 ) -> None:
-    # Two lost POSTs both applied (the first check ran before the portal showed it).
+    # An earlier uncertain POST that the portal applied after this run read the account
+    # (so it is not known), and this one, lost and applied too.
     portal.add(1, "SKU1")
     portal.fail("POST", 504, apply=True)
 
@@ -535,20 +575,6 @@ def test_lost_post_that_cannot_be_checked_is_ambiguous(
     assert len(portal.calls("POST")) == 1  # unknown outcome: never re-sent
     assert caught.value.attempts == 1
     assert isinstance(caught.value.__cause__, RetriesExhaustedError)
-
-
-def test_lost_post_checked_not_applied_until_out_of_attempts(
-    portal: FakePortal, sleeps: list[float]
-) -> None:
-    portal.fail("POST", 504, 504)
-    client = make_client(portal, sleeps, retry=RetryPolicy(max_attempts=2, jitter=False))
-
-    # Checked each time: certainly not applied, so it is not "ambiguous".
-    with pytest.raises(RetriesExhaustedError) as caught:
-        create(client)
-
-    assert caught.value.attempts == 2
-    assert [r.method for r in portal.requests] == ["POST", "GET", "POST", "GET"]
 
 
 # ------------------------------------------------- ambiguous writes: PUT, DELETE

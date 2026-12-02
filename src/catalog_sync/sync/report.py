@@ -32,7 +32,9 @@ _REASONS = {
 }
 _VERDICT = {
     ExitCode.OK: "completa",
-    ExitCode.SYNC_INCOMPLETE: "incompleta; lo pendiente se reintentará en la próxima ejecución",
+    ExitCode.SYNC_INCOMPLETE: (
+        "incompleta; lo pendiente se volverá a evaluar en la próxima ejecución"
+    ),
     ExitCode.DELETES_BLOCKED: "retiradas bloqueadas en alguna cuenta; revisa antes de forzar",
     ExitCode.FAILURE: "fallida",
 }

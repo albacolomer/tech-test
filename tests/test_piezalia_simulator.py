@@ -298,17 +298,20 @@ def test_post_timeout_after_the_portal_applied_it_is_not_resent(
     assert [x["sku"] for x in sim.listings(3)].count("TO-1") == 1
 
 
-def test_post_timeout_before_reaching_the_portal_is_sent_again(
+def test_post_timeout_not_found_on_reread_is_left_uncertain_not_resent(
     sim: Simulator, make_client: Factory
 ) -> None:
+    # It never reached the portal, but the client cannot know that: from its side the
+    # POST may still be applied later, so it is not sent again.
     client = make_client(transport=LoseResponse(after=False))
 
-    result = create(client, 3, "TO-2")
+    with pytest.raises(AmbiguousWriteError) as caught:
+        create(client, 3, "TO-2")
 
-    assert (result.outcome, result.attempts) == (WriteOutcome.APPLIED, 2)
-    # The portal saw: the check (two pages) and then the only POST that reached it.
-    assert sim.calls(3) == [("GET", None, 200), ("GET", None, 200), ("POST", "TO-2", 201)]
-    assert [x["sku"] for x in sim.listings(3)].count("TO-2") == 1
+    assert (caught.value.attempts, caught.value.code) == (1, "timeout")
+    # The portal saw only the check (two pages): no POST was re-sent.
+    assert sim.calls(3) == [("GET", None, 200), ("GET", None, 200)]
+    assert "TO-2" not in {x["sku"] for x in sim.listings(3)}
 
 
 def test_slow_portal_leaves_the_post_ambiguous_and_never_resends_it(

@@ -8,9 +8,12 @@ Retry rules, from the API's own error table:
   applied. Exponential backoff and retry (any method).
 - 504, other 5xx, a timeout or a dropped connection after sending: a write *may* have
   been applied. GET, PUT and DELETE are idempotent, so they are retried; a DELETE
-  that then gets 404 was done by the earlier attempt. A POST is never sent again
-  blindly: the account's listings are fetched first, and if the sku is there, that
-  listing is the result. Only if it is not there is the POST sent again.
+  that then gets 404 was done by the earlier attempt. A POST is never sent again:
+  the API has no idempotency key and accepts duplicate skus, so a second POST could
+  publish the same piece twice. The account is re-read instead: if a new listing
+  with the sku is there, that listing is the result; if not, the outcome stays
+  unknown (:class:`AmbiguousWriteError`), because the portal may still apply the
+  first POST after our read. The next sync re-reads the account and decides.
 - 401, 404 ``account_not_found``, 422: final, never retried.
 
 The client knows nothing about the catalog, the planner or the database.
@@ -160,14 +163,17 @@ class PiezaliaClient:
         price: Decimal,
         known_listing_ids: Collection[str] = (),
     ) -> WriteResult:
-        """Publish a listing. If the response is lost (504, timeout), the account is
-        re-read and a listing with this ``sku`` (not in ``known_listing_ids``, the ones
-        that existed before) is taken as the one created. Only if there is none is the
-        POST sent again. Raises :class:`AmbiguousWriteError` if it cannot tell."""
+        """Publish a listing. If the response is lost after sending (504, timeout), the
+        POST is never sent again. The account is re-read and a listing with this ``sku``
+        (not in ``known_listing_ids``, the ones that existed before) is taken as the one
+        created (``RECOVERED``). If there is none, or the account cannot be read, raises
+        :class:`AmbiguousWriteError`: the portal may still apply it, and the next sync,
+        reading the account again, decides whether to create it. A request that never
+        left (connection refused) is retried as usual."""
         path = _listings_path(account_id)
         known = frozenset(known_listing_ids)
 
-        def find_created(attempt: int) -> Listing | None:
+        def find_created(lost: _Transient, attempt: int) -> Listing:
             log.warning("POST %s sku=%s: response lost; checking whether it was created", path, sku)
             try:
                 listings = self.list_listings(account_id)
@@ -184,9 +190,25 @@ class PiezaliaClient:
                 ) from exc
             created = [x for x in listings if x.sku == sku and x.listing_id not in known]
             if not created:
-                log.warning("POST %s sku=%s: it was not created; sending it again", path, sku)
-                return None
-            newest = max(created, key=lambda x: x.sort_key)  # extras: duplicates to clean up
+                log.warning(
+                    "POST %s sku=%s: not in the account yet; left uncertain, not sent again",
+                    path,
+                    sku,
+                )
+                raise AmbiguousWriteError(
+                    "la respuesta se perdió y el anuncio no aparece al releer la cuenta; "
+                    "no se reenvía (puede aplicarse después)",
+                    account_id=account_id,
+                    method="POST",
+                    path=path,
+                    status=lost.status,
+                    code=lost.code,
+                    detail=lost.detail,
+                    attempts=attempt,
+                )
+            # More than one: an earlier uncertain POST applied after this run read the
+            # account. The newest is this one; the planner keeps the oldest next run.
+            newest = max(created, key=lambda x: x.sort_key)
             log.info("POST %s sku=%s: it was created as %s", path, sku, newest.listing_id)
             return newest
 
@@ -229,9 +251,10 @@ class PiezaliaClient:
         expected: int,
         body: dict[str, Any] | None = None,
         params: dict[str, Any] | None = None,
-        recover: Callable[[int], Listing | None] | None = None,
+        recover: Callable[[_Transient, int], Listing] | None = None,
     ) -> _Done:
-        """Send with retries. ``recover`` resolves a POST whose outcome is unknown."""
+        """Send with retries. ``recover`` resolves a POST whose outcome is unknown: it
+        returns the listing created, or raises; the POST is never sent again."""
         policy = self._retry
         maybe_applied = False  # some attempt of this write may have been applied
         attempt = 0
@@ -241,12 +264,9 @@ class PiezaliaClient:
             if isinstance(outcome, httpx.Response):
                 return _Done(outcome, None, attempt)
             if outcome.ambiguous:
-                maybe_applied = True
                 if recover is not None:
-                    found = recover(attempt)
-                    if found is not None:
-                        return _Done(None, found, attempt)
-                    maybe_applied = False  # checked: not applied, a new POST is safe
+                    return _Done(None, recover(outcome, attempt), attempt)
+                maybe_applied = True
 
             if attempt >= policy.max_attempts:
                 raise self._exhausted(outcome, maybe_applied, account_id, method, path, attempt)

@@ -572,6 +572,40 @@ def test_ambiguous_post_is_uncertain_mirrored_as_found_and_never_duplicated(env:
     assert skus(env, 1)["K2"] == 1
 
 
+@pytest.mark.parametrize("applied_late", [True, False], ids=["applied late", "never applied"])
+def test_lost_post_not_found_is_left_to_the_next_sync(env: Env, applied_late: bool) -> None:
+    small_portal(env)
+    env.import_csv("K1,Pieza,10.00,1", "K2,Pieza,10.00,1", "K3,Pieza,10.00,1")
+    lost: list[httpx.Request] = []
+
+    def lose_k2(request: httpx.Request) -> httpx.Response | None:
+        if request.method == "POST" and b'"K2"' in request.content and not lost:
+            lost.append(request)  # held back: the portal has not seen it when we re-read
+            raise httpx.ReadTimeout("lost", request=request)
+        return None
+
+    transport = Wrap(lose_k2)
+    result = env.sync(transport)
+
+    assert result.exit_code is ExitCode.SYNC_INCOMPLETE
+    [k2] = [op for op in env.operations() if op.product_id == "K2"]
+    assert (k2.status, k2.outcome, k2.error_code) == (S.UNCERTAIN, None, "timeout")
+    assert [c for c in env.writes() if c[1] == "K2"] == []  # not re-sent after the re-read
+    assert done(result)[1] == (2, 0, 0)
+    env.assert_mirror_matches(1)
+
+    if applied_late:  # the portal applies the first POST after our re-read
+        transport.inner.handle_request(lost[0]).read()
+
+    again = env.sync()
+
+    assert again.exit_code is ExitCode.OK
+    creates = [op.product_id for op in env.operations(again.run_id)]
+    assert creates == ([] if applied_late else ["K2"])
+    assert skus(env, 1)["K2"] == 1  # never duplicated
+    env.assert_mirror_matches(1)
+
+
 def test_account_lost_midway_stops_only_that_account(env: Env) -> None:
     small_portal(env)
     env.import_csv(*(f"K{i},Pieza,10.00,1|2" for i in range(1, 6)))

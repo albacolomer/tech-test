@@ -7,8 +7,9 @@ Each class tells the caller what to do next, not just what went wrong:
 - :class:`InvalidRequestError`: the portal refused the data (422); retrying won't help.
 - :class:`RetriesExhaustedError`: transient failures (429, 503, network) outlasted the
   retry budget. Nothing was applied, as far as the client can tell.
-- :class:`AmbiguousWriteError`: a write may or may not have been applied, and checking
-  was not possible. Re-read the account before deciding anything.
+- :class:`AmbiguousWriteError`: a write may or may not have been applied, and it
+  could not be confirmed (for a POST: the re-read did not show it, or failed). It is
+  not re-sent. Re-read the account before deciding anything.
 - :class:`UnexpectedResponseError`: the portal answered something the API does not
   describe (unknown status, malformed body).
 """
@@ -67,7 +68,8 @@ class RetriesExhaustedError(PiezaliaError):
 
 
 class AmbiguousWriteError(PiezaliaError):
-    """A write got a 504 or timed out, and whether it was applied is unknown."""
+    """A write got a 504 or timed out, and whether it was applied is unknown. For a
+    POST, also when the re-read does not show it: the portal may apply it later."""
 
 
 class UnexpectedResponseError(PiezaliaError):

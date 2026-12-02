@@ -60,7 +60,8 @@ class OperationStatus(StrEnum):
     IN_PROGRESS = "in_progress"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
-    # The write may or may not have been applied (504 / timeout); being verified.
+    # The write may or may not have been applied (504 / timeout). Final for this run:
+    # the next sync re-reads the account and decides.
     UNCERTAIN = "uncertain"
     BLOCKED = "blocked"  # delete held back by the per-account deletion cap
     SKIPPED = "skipped"  # not attempted: the account became unavailable
